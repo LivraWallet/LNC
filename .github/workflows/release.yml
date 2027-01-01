@@ -1,0 +1,56 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build
+        required: true
+permissions:
+  contents: write
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl, name: lnc-linux-x86_64, zig: true }
+          - { runner: ubuntu-latest, target: aarch64-unknown-linux-musl, name: lnc-linux-aarch64, zig: true }
+          - { runner: macos-latest, target: aarch64-apple-darwin, name: lnc-macos-aarch64 }
+          - { runner: macos-latest, target: x86_64-apple-darwin, name: lnc-macos-x86_64 }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, name: lnc-windows-x86_64.exe, ending: .exe }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - run: rustup target add ${{ matrix.target }}
+      - if: matrix.zig
+        run: pipx install cargo-zigbuild && pipx inject cargo-zigbuild ziglang && cargo zigbuild --release --locked -p livra-node-connector --target ${{ matrix.target }}
+      - if: ${{ !matrix.zig }}
+        run: cargo build --release --locked -p livra-node-connector --target ${{ matrix.target }}
+      - run: cp "target/${{ matrix.target }}/release/lnc${{ matrix.ending }}" "${{ matrix.name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum lnc-* > SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --verify-tag
+          gh release upload "$TAG" lnc-* SHA256SUMS --clobber

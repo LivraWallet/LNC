@@ -1,0 +1,17 @@
+[package]
+name = "livra-link"
+description = "Pairing code and encrypted channel used by Livra Node Connector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+curve25519-dalek = { version = "5.1.1", default-features = false }
+reed-solomon = "0.2"
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+zeroize = { workspace = true, features = ["derive"] }
