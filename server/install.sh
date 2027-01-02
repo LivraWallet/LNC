@@ -381,12 +381,20 @@ state() {
   say
 }
 
-size() { du -sk "$DATA/$1" 2>/dev/null | awk '{ size = $1 } END { printf "%.0f", size * 1024 }'; }
+weigh() {
+  SIZES=''
+  for name in $(services); do
+    owner=$(sed -n 's/^User=//p' "$UNITS/$name.service")
+    SIZES="$SIZES ${name#livra-}=$(du -sk "$DATA/$owner" 2>/dev/null | awk '{ size = $1 } END { printf "%.0f", size * 1024 }')"
+  done
+}
+
+size() { printf '%s' "$SIZES" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 
 measured() {
   case "$1" in
     litecoin|bitcoin)
-      "$PROGRAMS/bin/$1-cli" "-conf=$SETTINGS/$1.conf" getblockchaininfo 2>/dev/null | tr -d ' ",' | awk -F: '
+      timeout 15 "$PROGRAMS/bin/$1-cli" "-conf=$SETTINGS/$1.conf" getblockchaininfo 2>/dev/null | tr -d ' ",' | awk -F: '
         $1 == "blocks" { blocks = $2 }
         $1 == "headers" { headers = $2 }
         $1 == "verificationprogress" { done = $2 * 1000000 }
@@ -425,19 +433,45 @@ report() {
     found=''
     if [ "$status" = active ]; then found=$(measured "$short" || true); fi
     set -- ${found:-null null null}
-    list="${list:+$list,}{\"name\":\"$short\",\"state\":\"$status\",\"size\":$(size "$(sed -n 's/^User=//p' "$UNITS/$name.service")"),\"height\":$1,\"target\":$2,\"progress\":$3}"
+    list="${list:+$list,}{\"name\":\"$short\",\"state\":\"$status\",\"size\":$(size "$short" | grep . || printf 0),\"height\":$1,\"target\":$2,\"progress\":$3}"
   done
   disk=$(df -Pk "$DATA" | awk 'NR == 2 { printf "{\"free\":%.0f,\"total\":%.0f}", $4 * 1024, $2 * 1024 }')
   memory=$(awk '/^MemTotal/ { total = $2 } /^MemAvailable/ { free = $2 } END { printf "{\"free\":%.0f,\"total\":%.0f}", free * 1024, total * 1024 }' /proc/meminfo)
   printf '{"services":[%s],"disk":%s,"memory":%s,"uptime":%s}' "$list" "$disk" "$memory" "$(cut -d . -f 1 /proc/uptime)"
 }
 
-send() { report | curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -K "$1" -H 'content-type: application/json' --data-binary @- "$REPORTS" || true; }
+send() { report | curl -sS --max-time 30 -w ' %{http_code}' -K "$1" -H 'content-type: application/json' --data-binary @- "$REPORTS" || true; }
+
+pause() {
+  next=$(printf '%s' "$1" | sed -n 's/.*"next": *\([0-9][0-9]*\).*/\1/p')
+  if [ "${1##* }" = 200 ] && [ -n "$next" ] && [ "${#next}" -le 3 ] && [ "$next" -ge 5 ]; then printf '%s' "$next"; else printf 60; fi
+}
+
+follow() {
+  root
+  [ -f "$SETTINGS/panel" ] || fail 'Este servidor não está ligado ao painel.'
+  weighed=0
+  last=200
+  while :; do
+    now=$(date +%s)
+    if [ $((now - weighed)) -ge 60 ]; then
+      weigh
+      weighed=$now
+    fi
+    answer=$(send "$SETTINGS/panel")
+    status=${answer##* }
+    if [ "$status" != "$last" ]; then say "Resposta do painel: ${status:-sem conexão}"; fi
+    last=$status
+    sleep "$(pause "$answer")"
+  done
+}
 
 push() {
   root
   [ -f "$SETTINGS/panel" ] || fail 'Este servidor não está ligado ao painel.'
+  weigh
   answer=$(send "$SETTINGS/panel")
+  answer=${answer##* }
   [ "$answer" = 200 ] || fail "O painel não recebeu o estado. Resposta: $answer"
 }
 
@@ -458,7 +492,9 @@ panel() {
   ask_code 'Cole o código do painel'
   case "$code" in lvn_*[!A-Za-z0-9_-]*) fail 'Código inválido.' ;; lvn_*) ;; *) fail 'Código inválido.' ;; esac
   printf 'header = "authorization: Bearer %s"\n' "$code" | write panel.new root
+  weigh
   answer=$(send "$SETTINGS/panel.new")
+  answer=${answer##* }
   if [ "$answer" != 200 ]; then
     rm -f "${SETTINGS:?}/panel.new"
     if [ "$answer" = 401 ]; then fail 'O código não foi aceito. Confira no painel e tente novamente.'; fi
@@ -466,6 +502,20 @@ panel() {
   fi
   mv "$SETTINGS/panel.new" "$SETTINGS/panel"
   keep_command
+  link_panel
+  say 'Servidor ligado ao painel. O estado é enviado enquanto a máquina estiver ligada.'
+}
+
+refresh() {
+  root
+  [ "$(readlink -f "$0")" != "$COMMAND" ] || fail 'Baixe o livra-nodes.sh novo e execute: sh livra-nodes.sh atualizar'
+  [ -x "$COMMAND" ] || fail 'Instale os nós primeiro.'
+  keep_command
+  if [ -f "$SETTINGS/panel" ]; then link_panel; fi
+  say 'Comando atualizado. Os nós continuaram funcionando.'
+}
+
+link_panel() {
   cat >"$UNITS/livra-panel.service" <<END
 [Unit]
 Description=Estado dos nós para o painel da Livra
@@ -473,10 +523,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=oneshot
 Environment=LC_ALL=C.UTF-8
-ExecStart=$COMMAND enviar
-TimeoutStartSec=120
+ExecStart=$COMMAND acompanhar
+Restart=always
+RestartSec=30
 Nice=10
 NoNewPrivileges=true
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
@@ -488,26 +538,23 @@ ProtectControlGroups=true
 PrivateTmp=true
 PrivateDevices=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
-END
-  cat >"$UNITS/livra-panel.timer" <<END
-[Unit]
-Description=Estado dos nós para o painel da Livra
-
-[Timer]
-OnBootSec=30
-OnUnitActiveSec=60
-AccuracySec=5
 
 [Install]
-WantedBy=timers.target
+WantedBy=multi-user.target
 END
+  if [ -f "$UNITS/livra-panel.timer" ]; then
+    systemctl disable --now --quiet livra-panel.timer || true
+    rm -f "${UNITS:?}/livra-panel.timer"
+  fi
   systemctl daemon-reload
-  systemctl enable --now --quiet livra-panel.timer
-  say 'Servidor ligado ao painel. O estado é enviado a cada minuto.'
+  systemctl enable --quiet livra-panel
+  systemctl restart livra-panel
 }
 
 unlink_panel() {
-  if [ -f "$UNITS/livra-panel.timer" ]; then systemctl disable --now --quiet livra-panel.timer || true; fi
+  for part in livra-panel.timer livra-panel.service; do
+    if [ -f "$UNITS/$part" ]; then systemctl disable --now --quiet "$part" || true; fi
+  done
   rm -f "${UNITS:?}/livra-panel.timer" "${UNITS:?}/livra-panel.service" "${SETTINGS:?}/panel"
   systemctl daemon-reload
 }
@@ -578,11 +625,13 @@ main() {
     ligar) panel ;;
     desligar) root; unlink_panel; say 'Servidor desligado do painel.' ;;
     enviar) push ;;
+    acompanhar) follow ;;
+    atualizar) refresh ;;
     tunel) tunnel ;;
     remover) shift; if [ "$#" = 0 ]; then remove; else drop "$@"; fi ;;
     *)
       say 'livra-nodes instalar [litecoin] [monero] [bitcoin]'
-      say 'livra-nodes estado | registro | ligar | desligar | tunel'
+      say 'livra-nodes estado | registro | ligar | desligar | atualizar | tunel'
       say 'livra-nodes remover [litecoin] [monero] [bitcoin]'
       ;;
   esac
