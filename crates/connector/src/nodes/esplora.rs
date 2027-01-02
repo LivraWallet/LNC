@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 const MOST_RAW: usize = 800_000;
 
-fn text(address: &str, path: &str) -> Outcome<Option<String>> {
+pub fn read(address: &str, path: &str) -> Outcome<Option<String>> {
     match http::get(address, path)? {
         (200, body) => String::from_utf8(body).map(Some).map_err(|_| Trouble::Unreachable),
         (404, _) => Ok(None),
@@ -13,7 +13,7 @@ fn text(address: &str, path: &str) -> Outcome<Option<String>> {
 }
 
 pub fn examine(address: &str) -> Outcome<Health> {
-    let read = |path: &str| text(address, path)?.map(|text| text.trim().to_string()).ok_or(Trouble::Unreachable);
+    let read = |path: &str| read(address, path)?.map(|text| text.trim().to_string()).ok_or(Trouble::Unreachable);
     let genesis = read("block-height/0")?;
     if !hexadecimal(&genesis, 64) {
         return Err(Trouble::Unreachable);
@@ -24,8 +24,15 @@ pub fn examine(address: &str) -> Outcome<Health> {
     Ok(Health { chain, height, syncing: outdated(chain, tip["timestamp"].as_u64().unwrap_or_default()) })
 }
 
+fn word(text: &str) -> bool {
+    (10..=100).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+pub fn served(path: &str) -> bool {
+    path == "blocks" || path.strip_prefix("address/").and_then(|rest| rest.strip_suffix("/txs")).map_or_else(|| allowed(path), word)
+}
+
 pub fn allowed(path: &str) -> bool {
-    let word = |text: &str| (10..=100).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_alphanumeric());
     match path.split('/').collect::<Vec<_>>().as_slice() {
         ["block-height", "0"] | ["blocks", "tip", "height"] | ["fee-estimates"] | ["v1", "fees", "recommended"] => true,
         ["address", owner] | ["address", owner, "utxo"] => word(owner),
@@ -48,7 +55,7 @@ pub fn raw(params: &[Value]) -> Outcome<&str> {
 
 pub fn ask(address: &str, method: &str, params: &[Value]) -> Outcome<Value> {
     match method {
-        "get" => paths(params)?.into_iter().map(|path| text(address, path)).collect::<Outcome<Vec<_>>>().map(|found| result(json!(found))),
+        "get" => paths(params)?.into_iter().map(|path| read(address, path)).collect::<Outcome<Vec<_>>>().map(|found| result(json!(found))),
         "send" => match http::post(address, "tx", "text/plain", raw(params)?.as_bytes())? {
             (200 | 201, _) => Ok(result(json!(true))),
             (400, body) => Ok(json!({ "error": { "message": String::from_utf8_lossy(&body).chars().take(200).collect::<String>() } })),
@@ -70,6 +77,12 @@ mod tests {
         }
         for path in ["", "address/../tx", "address/bc1q", "tx/zz", "mempool", "v1/fees/recommended?x=1", "address/bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq/txs"] {
             assert!(!allowed(path), "{path}");
+        }
+        for path in ["blocks", "address/bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq/txs", "blocks/tip/height"] {
+            assert!(served(path), "{path}");
+        }
+        for path in ["mempool", "address/txs", "address/../blocks/txs", "address/bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq/txs/mempool"] {
+            assert!(!served(path), "{path}");
         }
         assert!(paths(&vec![json!("fee-estimates"); 26]).is_err());
         assert!(raw(&[json!("0200")]).is_ok());

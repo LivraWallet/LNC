@@ -42,17 +42,21 @@ fn allowed(route: &str, body: &[u8]) -> bool {
     }
 }
 
-pub fn ask(address: &str, route: &str, params: &[Value]) -> Outcome<Value> {
-    let [Value::String(body)] = params else { return Err(Trouble::Invalid) };
-    let body = URL_SAFE_NO_PAD.decode(body).map_err(|_| Trouble::Invalid)?;
-    if !allowed(route, &body) {
+pub fn pass(address: &str, route: &str, body: &[u8]) -> Outcome<Vec<u8>> {
+    if !allowed(route, body) {
         return Err(Trouble::Invalid);
     }
     let kind = if route.ends_with(".bin") { "application/octet-stream" } else { "application/json" };
-    match http::post(address, route, kind, &body)? {
-        (200, answer) => Ok(json!({ "answer": URL_SAFE_NO_PAD.encode(answer) })),
+    match http::post(address, route, kind, body)? {
+        (200, answer) => Ok(answer),
         _ => Err(Trouble::Unreachable),
     }
+}
+
+pub fn ask(address: &str, route: &str, params: &[Value]) -> Outcome<Value> {
+    let [Value::String(body)] = params else { return Err(Trouble::Invalid) };
+    let body = URL_SAFE_NO_PAD.decode(body).map_err(|_| Trouble::Invalid)?;
+    pass(address, route, &body).map(|answer| json!({ "answer": URL_SAFE_NO_PAD.encode(answer) }))
 }
 
 #[cfg(test)]

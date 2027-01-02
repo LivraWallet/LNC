@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 arti-client = { version = "0.49", default-features = false, features = ["compression", "onion-service-client", "rustls", "static-sqlite", "tokio"] }
 livra-link.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64.workspace = true
 bech32 = "0.11"
 bs58 = { version = "0.5", default-features = false, features = ["alloc", "check"] }

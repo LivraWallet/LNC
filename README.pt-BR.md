@@ -70,9 +70,34 @@ No Linux com systemd, escolha **Manter ligado em segundo plano** no conector. No
 | --- | --- |
 | `lnc` | abre o conector |
 | `lnc run` | mantém a conexão sem a interface |
+| `lnc serve` | responde a outro programa com os nós do `serve.json` |
 | `lnc --version` | mostra a versão |
 
 As configurações ficam em `~/.config/livra-node-connector` no Linux e no macOS e em `%APPDATA%\Livra Node Connector` no Windows. `LNC_HOME` muda a pasta. O arquivo guarda a chave privada do conector: não compartilhe.
+
+## Atender outro programa
+
+O `lnc serve` responde por HTTP, no formato do Esplora, com os mesmos limites sobre o que chega ao nó. Ele lê o `serve.json` da pasta de configurações:
+
+```json
+{
+  "listen": "127.0.0.1:8640",
+  "token": "SHA-256 do código de acesso, em hexadecimal",
+  "nodes": [
+    { "chain": "bip122:12a765e31ffd4059bada1e25190f6e98", "software": "electrum", "address": "127.0.0.1:50001" },
+    { "chain": "bip122:000000000019d6689c085ae165831e93", "software": "core", "address": "http://usuario:senha@127.0.0.1:8332" },
+    { "chain": "monero:mainnet", "software": "monero", "address": "http://127.0.0.1:18081" }
+  ]
+}
+```
+
+Envie o código em `Authorization: Bearer`. Cada rede tem o próprio caminho, como `/litecoin/blocks` e `/monero/get_height`, e `/health` mostra a altura de cada nó. Um nó que ainda está sincronizando não recebe pedidos.
+
+Com `core`, um Bitcoin Core podado informa blocos e taxas e transmite transações. Para consultar um endereço, é preciso um servidor Electrum.
+
+O tráfego não é cifrado: mantenha o `listen` no próprio computador e coloque um túnel ou um proxy com TLS na frente.
+
+O [server/install.sh](server/install.sh) prepara os nós de Litecoin completo, Monero podado e Bitcoin podado com o conector, no Debian ou no Ubuntu. Ele confere a assinatura de cada programa antes de instalar.
 
 ## Proteção
 

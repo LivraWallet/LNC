@@ -25,6 +25,7 @@ pub enum Software {
     Ethereum,
     Electrum,
     Esplora,
+    Core,
     Monero,
 }
 
@@ -143,6 +144,10 @@ impl Home {
 
     pub fn folder(&self, name: &str) -> PathBuf {
         self.0.join(name)
+    }
+
+    pub fn service(&self) -> io::Result<Vec<u8>> {
+        fs::read(self.0.join("serve.json"))
     }
 
     fn file(&self) -> PathBuf {

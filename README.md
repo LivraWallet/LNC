@@ -70,9 +70,34 @@ On Linux with systemd, choose **Keep running in the background** in the connecto
 | --- | --- |
 | `lnc` | opens the connector |
 | `lnc run` | keeps connected without the interface |
+| `lnc serve` | answers another program with the nodes in `serve.json` |
 | `lnc --version` | shows the version |
 
 Settings stay in `~/.config/livra-node-connector` on Linux and macOS and in `%APPDATA%\Livra Node Connector` on Windows. `LNC_HOME` changes the folder. The file holds the connector's private key: do not share it.
+
+## Serve another program
+
+`lnc serve` answers over HTTP, in the format of Esplora, with the same limits on what reaches the node. It reads `serve.json` from the settings folder:
+
+```json
+{
+  "listen": "127.0.0.1:8640",
+  "token": "SHA-256 of the access token, in hexadecimal",
+  "nodes": [
+    { "chain": "bip122:12a765e31ffd4059bada1e25190f6e98", "software": "electrum", "address": "127.0.0.1:50001" },
+    { "chain": "bip122:000000000019d6689c085ae165831e93", "software": "core", "address": "http://user:password@127.0.0.1:8332" },
+    { "chain": "monero:mainnet", "software": "monero", "address": "http://127.0.0.1:18081" }
+  ]
+}
+```
+
+Send the token in `Authorization: Bearer`. Each network has its own path, such as `/litecoin/blocks` and `/monero/get_height`, and `/health` shows the height of every node. A node that is still synchronizing gets no requests.
+
+With `core`, a pruned Bitcoin Core answers about blocks and fees and broadcasts transactions. Looking up an address needs an Electrum server.
+
+Traffic is not encrypted: keep `listen` on the computer itself and put a tunnel or a TLS proxy in front of it.
+
+[server/install.sh](server/install.sh) sets up full Litecoin, pruned Monero and pruned Bitcoin nodes with the connector on Debian or Ubuntu. It checks the signature of each program before installing it.
 
 ## How it is protected
 

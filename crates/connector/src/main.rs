@@ -3,6 +3,7 @@ mod included;
 mod live;
 mod nodes;
 mod relay;
+mod serve;
 mod service;
 mod state;
 mod tor;
@@ -24,6 +25,7 @@ const HELP: &str = "Livra Node Connector
 
 lnc            open the connector
 lnc run        keep connected without the interface
+lnc serve      answer another program with the nodes in serve.json
 lnc --version  show the version
 
 LNC_HOME       folder where the settings are kept
@@ -108,6 +110,7 @@ fn main() -> ExitCode {
     let run = match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => false,
         ["run"] => true,
+        ["serve"] => return finish(Home::open().and_then(|home| serve::open(&home))),
         ["--version" | "-V"] => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -117,7 +120,11 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     };
-    match start(run) {
+    finish(start(run))
+}
+
+fn finish(done: io::Result<()>) -> ExitCode {
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

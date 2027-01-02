@@ -14,6 +14,7 @@ const PATIENCE: Duration = Duration::from_secs(40);
 const MOST: u64 = 48 * 1024 * 1024;
 const MOST_IDLE: usize = 6;
 const MOST_INPUTS: usize = 400;
+const RECENT: usize = 25;
 const COIN: f64 = 100_000_000.0;
 const HEADER_TIME: std::ops::Range<usize> = 68..72;
 
@@ -131,21 +132,32 @@ fn place(script: &[u8]) -> String {
 }
 
 fn genesis(address: &str) -> Outcome<String> {
-    let header = bytes(&one(address, "blockchain.block.header", json!([0]))?)?;
-    Ok(backwards(&Sha256::digest(Sha256::digest(header))))
+    Block::read(0, &one(address, "blockchain.block.header", json!([0]))?).map(|block| block.hash)
 }
 
-fn tip(address: &str) -> Outcome<(u64, u64)> {
+struct Block {
+    height: u64,
+    time: u64,
+    hash: String,
+}
+
+impl Block {
+    fn read(height: u64, header: &Value) -> Outcome<Self> {
+        let header = bytes(header)?;
+        let time = header.get(HEADER_TIME).and_then(|bytes| bytes.try_into().ok()).map(u32::from_le_bytes).ok_or(Trouble::Unreachable)?;
+        Ok(Self { height, time: u64::from(time), hash: backwards(&Sha256::digest(Sha256::digest(header))) })
+    }
+}
+
+fn tip(address: &str) -> Outcome<Block> {
     let tip = one(address, "blockchain.headers.subscribe", json!([]))?;
-    let header = bytes(&tip["hex"])?;
-    let time = header.get(HEADER_TIME).and_then(|bytes| bytes.try_into().ok()).map(u32::from_le_bytes).ok_or(Trouble::Unreachable)?;
-    Ok((tip["height"].as_u64().ok_or(Trouble::Unreachable)?, u64::from(time)))
+    Block::read(tip["height"].as_u64().ok_or(Trouble::Unreachable)?, &tip["hex"])
 }
 
 pub fn examine(address: &str) -> Outcome<Health> {
     let chain = chains::by_genesis(&genesis(address)?).ok_or(Trouble::Unknown)?;
-    let (height, time) = tip(address)?;
-    Ok(Health { chain, height, syncing: outdated(chain, time) })
+    let tip = tip(address)?;
+    Ok(Health { chain, height: tip.height, syncing: outdated(chain, tip.time) })
 }
 
 fn summary(address: &str, script: &[u8]) -> Outcome<Value> {
@@ -174,7 +186,37 @@ fn unspent(address: &str, script: &[u8]) -> Outcome<Value> {
     Ok(coins.map(|coin| json!({ "txid": coin["tx_hash"], "vout": coin["tx_pos"], "value": coin["value"], "status": status(coin["height"].as_i64().unwrap_or_default()) })).collect())
 }
 
-fn transaction(address: &str, format: &Format, id: &str) -> Outcome<Option<Value>> {
+fn settled(address: &str, height: i64) -> Outcome<Value> {
+    let mut status = status(height);
+    if let Some(height) = u64::try_from(height).ok().filter(|height| *height > 0) {
+        let block = Block::read(height, &one(address, "blockchain.block.header", json!([height]))?)?;
+        status["block_hash"] = json!(block.hash);
+        status["block_time"] = json!(block.time);
+    }
+    Ok(status)
+}
+
+fn height_of(address: &str, format: &Format, id: &str, outputs: &[script::Output]) -> Outcome<i64> {
+    if let Some(height) = query(address, &[("blockchain.transaction.get_height", json!([id]))])?.remove(0).ok().and_then(|height| height.as_i64()) {
+        return Ok(height);
+    }
+    for output in outputs.iter().filter(|output| script::to_address(format, &output.script).is_some()) {
+        let history = query(address, &[("blockchain.scripthash.get_history", json!([place(&output.script)]))])?.remove(0).unwrap_or_default();
+        if let Some(entry) = history.as_array().and_then(|list| list.iter().find(|entry| entry["tx_hash"] == id)) {
+            return Ok(entry["height"].as_i64().unwrap_or_default());
+        }
+    }
+    Ok(0)
+}
+
+fn recent(address: &str, format: &Format, script: &[u8]) -> Outcome<Value> {
+    let history = one(address, "blockchain.scripthash.get_history", json!([place(script)]))?;
+    let mut list: Vec<(i64, &str)> = history.as_array().ok_or(Trouble::Unreachable)?.iter().map(|entry| entry["height"].as_i64().zip(entry["tx_hash"].as_str())).collect::<Option<_>>().ok_or(Trouble::Unreachable)?;
+    list.sort_by_key(|(height, _)| if *height > 0 { -height } else { i64::MIN });
+    list.into_iter().take(RECENT).filter_map(|(height, id)| transaction(address, format, id, Some(height)).transpose()).collect()
+}
+
+fn transaction(address: &str, format: &Format, id: &str, height: Option<i64>) -> Outcome<Option<Value>> {
     let Ok(raw) = query(address, &[("blockchain.transaction.get", json!([id]))])?.remove(0) else { return Ok(None) };
     let found = script::parse(&bytes(&raw)?).ok_or(Trouble::Unreachable)?;
     if found.inputs.len() > MOST_INPUTS {
@@ -196,20 +238,17 @@ fn transaction(address: &str, format: &Format, id: &str) -> Outcome<Option<Value
     }
     let outputs: Vec<Value> = found.outputs.iter().map(|output| json!({ "scriptpubkey_address": script::to_address(format, &output.script), "value": output.value })).collect();
     let kept: u64 = found.outputs.iter().map(|output| output.value).sum();
-    let watched: Vec<Query> = found.outputs.iter().filter(|output| script::to_address(format, &output.script).is_some()).map(|output| ("blockchain.scripthash.get_history", json!([place(&output.script)]))).collect();
-    let mut height = 0;
-    for question in watched {
-        let history = query(address, &[question])?.remove(0).unwrap_or_default();
-        if let Some(entry) = history.as_array().and_then(|list| list.iter().find(|entry| entry["tx_hash"] == id)) {
-            height = entry["height"].as_i64().unwrap_or_default();
-            break;
-        }
-    }
-    let mut answer = json!({ "txid": id, "vin": inputs, "vout": outputs, "status": status(height) });
+    let height = height.map_or_else(|| height_of(address, format, id, &found.outputs), Ok)?;
+    let mut answer = json!({ "txid": id, "vin": inputs, "vout": outputs, "status": settled(address, height)? });
     if !minted {
         answer["fee"] = json!(paid.saturating_sub(kept));
     }
     Ok(Some(answer))
+}
+
+pub fn recommended(rates: &Value) -> String {
+    let thousandths = (rates["1"].as_f64().unwrap_or_default() * 1000.0).round() as u64;
+    json!({ "fastestFee": thousandths.div_ceil(1000).max(1) }).to_string()
 }
 
 fn fees(address: &str) -> Outcome<Value> {
@@ -221,15 +260,18 @@ fn fees(address: &str) -> Outcome<Value> {
     Ok(json!({ "1": rate * COIN / 1000.0 }))
 }
 
-fn read(address: &str, format: &Format, path: &str) -> Outcome<Option<String>> {
+pub fn read(address: &str, format: &Format, path: &str) -> Outcome<Option<String>> {
     let script = |owner: &str| script::of_address(format, owner).ok_or(Trouble::Invalid);
     match path.split('/').collect::<Vec<_>>().as_slice() {
         ["block-height", "0"] => genesis(address).map(Some),
-        ["blocks", "tip", "height"] => tip(address).map(|(height, _)| Some(height.to_string())),
+        ["blocks", "tip", "height"] => tip(address).map(|tip| Some(tip.height.to_string())),
+        ["blocks"] => tip(address).map(|tip| Some(json!([{ "id": tip.hash, "height": tip.height, "timestamp": tip.time }]).to_string())),
+        ["v1", "fees", "recommended"] => fees(address).map(|found| Some(recommended(&found))),
         ["fee-estimates"] => fees(address).map(|found| Some(found.to_string())),
         ["address", owner] => summary(address, &script(owner)?).map(|found| Some(found.to_string())),
         ["address", owner, "utxo"] => unspent(address, &script(owner)?).map(|found| Some(found.to_string())),
-        ["tx", id] => Ok(transaction(address, format, id)?.map(|found| found.to_string())),
+        ["address", owner, "txs"] => recent(address, format, &script(owner)?).map(|found| Some(found.to_string())),
+        ["tx", id] => Ok(transaction(address, format, id, None)?.map(|found| found.to_string())),
         _ => Ok(None),
     }
 }
@@ -249,5 +291,17 @@ pub fn ask(address: &str, chain: &Chain, method: &str, params: &[Value]) -> Outc
             }
         },
         _ => Err(Trouble::Invalid),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_is_rounded_up_only_when_it_has_to_be() {
+        for (rate, fee) in [(0.0, 1), (1.0000000000000002, 1), (1.001, 2), (12.4, 13)] {
+            assert_eq!(recommended(&json!({ "1": rate })), json!({ "fastestFee": fee }).to_string());
+        }
     }
 }

@@ -329,7 +329,7 @@ impl Words {
             Trouble::Unknown => self.unknown,
             Trouble::Syncing => self.syncing,
             Trouble::Invalid => self.invalid,
-            Trouble::Unreachable | Trouble::NotAllowed | Trouble::Unproven(_) => self.unreachable,
+            Trouble::Unreachable | Trouble::NotAllowed | Trouble::Unsupported | Trouble::Unproven(_) => self.unreachable,
         }
     }
 }

@@ -1,3 +1,4 @@
+mod core;
 mod electrum;
 mod esplora;
 mod ethereum;
@@ -6,7 +7,7 @@ mod monero;
 mod script;
 pub mod seal;
 
-use crate::chains::Chain;
+use crate::chains::{Chain, Family};
 use crate::state::{Node, Software};
 use livra_link::message::Grant;
 use serde_json::{json, Value};
@@ -24,6 +25,7 @@ pub enum Trouble {
     Syncing,
     NotAllowed,
     Invalid,
+    Unsupported,
     Unproven(seal::Print),
 }
 
@@ -34,7 +36,7 @@ impl Trouble {
             Self::Unknown => "node_unknown",
             Self::Syncing => "node_syncing",
             Self::NotAllowed => "node_not_allowed",
-            Self::Invalid => "invalid_request",
+            Self::Invalid | Self::Unsupported => "invalid_request",
         }
     }
 }
@@ -70,6 +72,7 @@ pub fn examine(software: Software, address: &str) -> Outcome<Health> {
         Software::Ethereum => ethereum::examine(address),
         Software::Electrum => electrum::examine(address),
         Software::Esplora => esplora::examine(address),
+        Software::Core => core::examine(address),
         Software::Monero => monero::examine(address),
     }
 }
@@ -83,8 +86,26 @@ pub fn ask(node: &Node, grant: Grant, method: &str, params: &[Value]) -> Outcome
         Software::Ethereum => ethereum::ask(&node.address, method, params),
         Software::Electrum => electrum::ask(&node.address, chain, method, params),
         Software::Esplora => esplora::ask(&node.address, method, params),
+        Software::Core => core::ask(&node.address, method, params),
         Software::Monero => monero::ask(&node.address, method, params),
     }
+}
+
+pub fn read(node: &Node, path: &str) -> Outcome<Option<String>> {
+    let Some(Chain { family: Family::Coin { format, .. }, .. }) = node.chain() else { return Err(Trouble::Invalid) };
+    if !esplora::served(path) {
+        return Err(Trouble::Invalid);
+    }
+    match node.software {
+        Software::Electrum => electrum::read(&node.address, format, path),
+        Software::Esplora => esplora::read(&node.address, path),
+        Software::Core => core::read(&node.address, path),
+        Software::Ethereum | Software::Monero => Err(Trouble::Invalid),
+    }
+}
+
+pub fn pass(node: &Node, route: &str, body: &[u8]) -> Outcome<Vec<u8>> {
+    if node.software == Software::Monero { monero::pass(&node.address, route, body) } else { Err(Trouble::Invalid) }
 }
 
 pub const LIKELY: [(Software, &str); 12] = [
@@ -103,7 +124,6 @@ pub const LIKELY: [(Software, &str); 12] = [
 ];
 
 pub fn recognize(chain: &Chain, typed: &str) -> Option<(Software, String)> {
-    use crate::chains::Family;
     let typed = typed.trim().trim_end_matches('/');
     let web = typed.starts_with("http://") || typed.starts_with("https://");
     if typed.is_empty() || typed.chars().any(|letter| letter.is_whitespace() || letter.is_control()) {
@@ -154,7 +174,7 @@ mod tests {
 
     #[test]
     fn reading_only_never_publishes() {
-        for (software, chain, method) in [(Software::Ethereum, 0, "eth_sendRawTransaction"), (Software::Electrum, 1, "send"), (Software::Esplora, 2, "send"), (Software::Monero, 3, "send_raw_transaction")] {
+        for (software, chain, method) in [(Software::Ethereum, 0, "eth_sendRawTransaction"), (Software::Electrum, 1, "send"), (Software::Esplora, 2, "send"), (Software::Core, 1, "send"), (Software::Monero, 3, "send_raw_transaction")] {
             let node = Node { chain: CHAINS[chain].id.into(), software, address: "127.0.0.1:1".into() };
             assert_eq!(ask(&node, Grant::Read, method, &[json!("00")]), Err(Trouble::NotAllowed));
         }
