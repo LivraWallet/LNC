@@ -97,7 +97,7 @@ Com `core`, um Bitcoin Core podado informa blocos e taxas e transmite transaçõ
 
 O tráfego não é cifrado: mantenha o `listen` no próprio computador e coloque um túnel ou um proxy com TLS na frente.
 
-O [server/install.sh](server/install.sh) prepara os nós de Litecoin completo, Monero podado e Bitcoin podado com o conector, no Debian ou no Ubuntu. Ele confere a assinatura de cada programa antes de instalar.
+O [server/install.sh](server/install.sh) prepara os nós de Litecoin completo, Monero podado e Bitcoin podado com o conector, no Debian ou no Ubuntu. Ele confere a assinatura de cada programa antes de instalar. `livra-nodes ligar` envia o estado da sincronização ao painel administrativo da Livra, e só funciona com um código criado nele.
 
 ## Proteção
 

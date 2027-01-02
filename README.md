@@ -97,7 +97,7 @@ With `core`, a pruned Bitcoin Core answers about blocks and fees and broadcasts 
 
 Traffic is not encrypted: keep `listen` on the computer itself and put a tunnel or a TLS proxy in front of it.
 
-[server/install.sh](server/install.sh) sets up full Litecoin, pruned Monero and pruned Bitcoin nodes with the connector on Debian or Ubuntu. It checks the signature of each program before installing it.
+[server/install.sh](server/install.sh) sets up full Litecoin, pruned Monero and pruned Bitcoin nodes with the connector on Debian or Ubuntu. It checks the signature of each program before installing it. `livra-nodes ligar` reports the synchronization state to the Livra administration panel and only works with a code created there.
 
 ## How it is protected
 

@@ -10,6 +10,7 @@ FULCRUM_KEY=D465135F97D0047E18E99DC321810A542031C02C
 BITCOIN_KEY=E777299FC265DD04793070EB944D35F9AC3DB76A
 MONERO_KEY=81AC591FE9C4B65C5806AFC3F0AF4D462A0BDF92
 SITE="${LNC_SITE:-https://livrawallet.com}"
+REPORTS="${LIVRA_API:-https://api.livrawallet.com}/v1/machines/report"
 
 PROGRAMS=/opt/livra-nodes
 SETTINGS=/etc/livra-nodes
@@ -380,6 +381,137 @@ state() {
   say
 }
 
+size() { du -sk "$DATA/$1" 2>/dev/null | awk '{ size = $1 } END { printf "%.0f", size * 1024 }'; }
+
+measured() {
+  case "$1" in
+    litecoin|bitcoin)
+      "$PROGRAMS/bin/$1-cli" "-conf=$SETTINGS/$1.conf" getblockchaininfo 2>/dev/null | tr -d ' ",' | awk -F: '
+        $1 == "blocks" { blocks = $2 }
+        $1 == "headers" { headers = $2 }
+        $1 == "verificationprogress" { done = $2 * 1000000 }
+        $1 == "initialblockdownload" { first = $2 }
+        END {
+          if (blocks == "") exit
+          if (first == "false") done = 1000000
+          if (done > 1000000) done = 1000000
+          printf "%.0f %.0f %.0f", blocks, headers, done
+        }' ;;
+    monero)
+      { curl -s --max-time 5 http://127.0.0.1:18081/get_info || true; } | tr -d ' ",' | awk -F: '
+        $1 == "height" { height = $2 }
+        $1 == "target_height" { target = $2 }
+        $1 == "synchronized" { ready = $2 }
+        END {
+          if (height == "") exit
+          if (ready == "true" && target + 0 <= height + 0) printf "%.0f %.0f 1000000", height, height
+          else if (target + 0 > height + 0) printf "%.0f %.0f %.0f", height, target, int(height * 1000000 / target)
+          else printf "%.0f null null", height
+        }' ;;
+    fulcrum)
+      if ss -Hltn 'sport = :50001' | grep -q .; then printf 'null null 1000000'; return; fi
+      journalctl -u livra-fulcrum -n 400 -o cat --no-pager 2>/dev/null | sed -n 's/.*Processed height: \([0-9][0-9]*\), \([0-9.][0-9.]*\)%.*/\1 \2/p' | awk '
+        { height = $1; done = $2 * 10000 }
+        END { if (height != "") printf "%.0f null %.0f", height, (done > 999999 ? 999999 : done) }' ;;
+  esac
+}
+
+report() {
+  list=''
+  for name in $(services); do
+    short=${name#livra-}
+    status=$(systemctl is-active "$name" 2>/dev/null || true)
+    case "$status" in active|activating|deactivating|failed|reloading) ;; *) status=inactive ;; esac
+    found=''
+    if [ "$status" = active ]; then found=$(measured "$short" || true); fi
+    set -- ${found:-null null null}
+    list="${list:+$list,}{\"name\":\"$short\",\"state\":\"$status\",\"size\":$(size "$(sed -n 's/^User=//p' "$UNITS/$name.service")"),\"height\":$1,\"target\":$2,\"progress\":$3}"
+  done
+  disk=$(df -Pk "$DATA" | awk 'NR == 2 { printf "{\"free\":%.0f,\"total\":%.0f}", $4 * 1024, $2 * 1024 }')
+  memory=$(awk '/^MemTotal/ { total = $2 } /^MemAvailable/ { free = $2 } END { printf "{\"free\":%.0f,\"total\":%.0f}", free * 1024, total * 1024 }' /proc/meminfo)
+  printf '{"services":[%s],"disk":%s,"memory":%s,"uptime":%s}' "$list" "$disk" "$memory" "$(cut -d . -f 1 /proc/uptime)"
+}
+
+send() { report | curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -K "$1" -H 'content-type: application/json' --data-binary @- "$REPORTS" || true; }
+
+push() {
+  root
+  [ -f "$SETTINGS/panel" ] || fail 'Este servidor não está ligado ao painel.'
+  answer=$(send "$SETTINGS/panel")
+  [ "$answer" = 200 ] || fail "O painel não recebeu o estado. Resposta: $answer"
+}
+
+ask_code() {
+  printf '%s (ele não aparece na tela): ' "$1" >/dev/tty
+  trap 'stty echo </dev/tty' EXIT
+  trap 'exit 1' HUP INT TERM
+  stty -echo </dev/tty
+  read -r code </dev/tty || code=''
+  stty echo </dev/tty
+  printf '\n' >/dev/tty
+  [ -n "$code" ] || fail 'Nenhum código informado.'
+}
+
+panel() {
+  root
+  [ -n "$(services)" ] || fail 'Instale os nós primeiro.'
+  ask_code 'Cole o código do painel'
+  case "$code" in lvn_*[!A-Za-z0-9_-]*) fail 'Código inválido.' ;; lvn_*) ;; *) fail 'Código inválido.' ;; esac
+  printf 'header = "authorization: Bearer %s"\n' "$code" | write panel.new root
+  answer=$(send "$SETTINGS/panel.new")
+  if [ "$answer" != 200 ]; then
+    rm -f "${SETTINGS:?}/panel.new"
+    if [ "$answer" = 401 ]; then fail 'O código não foi aceito. Confira no painel e tente novamente.'; fi
+    fail "Não foi possível falar com a Livra. Resposta: $answer"
+  fi
+  mv "$SETTINGS/panel.new" "$SETTINGS/panel"
+  keep_command
+  cat >"$UNITS/livra-panel.service" <<END
+[Unit]
+Description=Estado dos nós para o painel da Livra
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=LC_ALL=C.UTF-8
+ExecStart=$COMMAND enviar
+TimeoutStartSec=120
+Nice=10
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+END
+  cat >"$UNITS/livra-panel.timer" <<END
+[Unit]
+Description=Estado dos nós para o painel da Livra
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target
+END
+  systemctl daemon-reload
+  systemctl enable --now --quiet livra-panel.timer
+  say 'Servidor ligado ao painel. O estado é enviado a cada minuto.'
+}
+
+unlink_panel() {
+  if [ -f "$UNITS/livra-panel.timer" ]; then systemctl disable --now --quiet livra-panel.timer || true; fi
+  rm -f "${UNITS:?}/livra-panel.timer" "${UNITS:?}/livra-panel.service" "${SETTINGS:?}/panel"
+  systemctl daemon-reload
+}
+
 tunnel() {
   root
   [ -f "$SETTINGS/token" ] || fail 'Instale os nós primeiro.'
@@ -390,14 +522,7 @@ tunnel() {
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cloudflared >/dev/null
   fi
-  printf 'Cole o código do túnel (ele não aparece na tela): ' >/dev/tty
-  trap 'stty echo </dev/tty' EXIT
-  trap 'exit 1' HUP INT TERM
-  stty -echo </dev/tty
-  read -r code </dev/tty || code=''
-  stty echo </dev/tty
-  printf '\n' >/dev/tty
-  [ -n "$code" ] || fail 'Nenhum código informado.'
+  ask_code 'Cole o código do túnel'
   person livra-tunnel
   printf '%s' "$code" | write tunnel livra-tunnel
   unit tunnel 'Cloudflare Tunnel' livra-tunnel "$(command -v cloudflared) tunnel --no-autoupdate run --token-file $SETTINGS/tunnel"
@@ -413,10 +538,36 @@ remove() {
     systemctl disable --now --quiet "$name" || true
     rm -f "${UNITS:?}/${name:?}.service"
   done
-  systemctl daemon-reload
+  unlink_panel
   rm -rf "${PROGRAMS:?}"
   rm -f "${COMMAND:?}"
   say "Programas removidos. Os blocos continuam em $DATA e os ajustes em $SETTINGS."
+}
+
+drop() {
+  root
+  for name in "$@"; do
+    case "$name" in litecoin|monero|bitcoin) ;; *) fail "Rede desconhecida: $name" ;; esac
+    [ -f "$UNITS/livra-$name.service" ] || fail "Esta máquina não tem a rede $name."
+  done
+  left=''
+  for name in litecoin monero bitcoin; do
+    case " $* " in *" $name "*) continue ;; esac
+    if [ -f "$UNITS/livra-$name.service" ]; then left="$left $name"; fi
+  done
+  [ -n "$left" ] || fail 'Nenhuma rede ficaria nesta máquina. Para retirar tudo: livra-nodes remover'
+  gone=''
+  for name in "$@"; do
+    parts=$name
+    if [ "$name" = litecoin ]; then parts='fulcrum litecoin'; fi
+    for part in $parts; do
+      systemctl disable --now --quiet "livra-$part" || true
+      rm -f "${UNITS:?}/livra-${part:?}.service" "${SETTINGS:?}/${part:?}.conf"
+      gone="$gone $DATA/livra-$part"
+    done
+  done
+  setup $left
+  say "Rede retirada. Os blocos dela continuam em:$gone"
 }
 
 main() {
@@ -424,11 +575,15 @@ main() {
     instalar) if [ "$#" != 0 ]; then shift; fi; setup "$@" ;;
     estado) state ;;
     registro) exec journalctl -f -n 50 -u 'livra-*' ;;
+    ligar) panel ;;
+    desligar) root; unlink_panel; say 'Servidor desligado do painel.' ;;
+    enviar) push ;;
     tunel) tunnel ;;
-    remover) remove ;;
+    remover) shift; if [ "$#" = 0 ]; then remove; else drop "$@"; fi ;;
     *)
       say 'livra-nodes instalar [litecoin] [monero] [bitcoin]'
-      say 'livra-nodes estado | registro | tunel | remover'
+      say 'livra-nodes estado | registro | ligar | desligar | tunel'
+      say 'livra-nodes remover [litecoin] [monero] [bitcoin]'
       ;;
   esac
 }
